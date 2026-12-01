@@ -82,7 +82,7 @@ class Optimizer:
     """Owns every running study."""
 
     #: Set by ``AppState`` once the assistant exists; LLM Power Pool Lab tasks call it.
-    llm: LLMService
+    llm: LLMService | None = None
 
     def __init__(
         self,

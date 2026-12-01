@@ -179,6 +179,21 @@ async def migrate(connection: AsyncConnection) -> None:
             [index.name or "" for index in table.indexes if await _create_index(connection, index)]
         )
 
+    # Project historical requests without rewriting their original intent/dedup hashes.
+    from ..engine.lifecycle import configuration_key
+
+    missing = (
+        select(SimulationRecord.id, SimulationRecord.payload)
+        .where(SimulationRecord.configuration_key.is_(None), SimulationRecord.is_batch.is_(False))
+        .limit(500)
+    )
+    while batch := (await connection.execute(missing)).all():
+        for record_id, payload in batch:
+            await connection.execute(
+                update(SimulationRecord)
+                .where(SimulationRecord.id == record_id)
+                .values(configuration_key=configuration_key(payload))
+            )
     # Existing opted-in pilot records predate the engine's per-record retry policy.
     # Preserve their hard cap, including records shared with another task. Once false,
     # the policy stays on the record even if the original study is later removed.

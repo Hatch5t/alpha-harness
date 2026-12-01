@@ -116,6 +116,7 @@ def review_candidates(
         if key:
             indexed.setdefault(key, []).append(str(row["alpha_id"]))
 
+    submitted_ids = {r["alpha_id"] for r in submitted}
     evidence: list[CandidateEvidence] = []
     for alpha_id in plan.candidate_ids:
         row = stored.get(alpha_id, {})
@@ -173,6 +174,10 @@ def review_candidates(
         out.pool_verdict = pool.get("verdict")
         if plan.purpose == "power_pool" and out.pool_verdict not in {"clear", "beats"}:
             out.reasons.append("Local Power Pool orthogonality is unmeasured or blocked.")
+        if set(plan.baseline_ids) - submitted_ids:
+            out.reasons.append(
+                "Frozen baseline contains members absent from the submitted portfolio."
+            )
         _review_windows(plan, out, series)
 
     # The shortlist is ranked by discovery performance alone.

@@ -157,10 +157,31 @@ function SubmissionOrder({
           <p className="num mb-3 text-body-compact text-ink-muted">
             {fmt.int(found.picks.length + found.blocked.length + found.unmeasured.length)} Pass
             Power Pool Correlation today → {fmt.int(found.picks.length)} can be submitted one after
-            another · {fmt.int(found.blocked.length)} blocked by an earlier pick
+            another under this local correlation rule · {fmt.int(found.blocked.length)} blocked by
+            an earlier pick
             {found.unmeasured.length > 0 &&
               ` · ${fmt.int(found.unmeasured.length)} not measured: no daily PnL stored`}
           </p>
+          {found.portfolioComparison && (
+            <details className="mb-3">
+              <summary>Compare portfolio contribution with the greedy order</summary>
+              <p>
+                {String(
+                  found.portfolioComparison['reason'] ?? found.portfolioComparison['objective'],
+                )}
+              </p>
+              {Array.isArray(found.portfolioComparison['proposed']) && (
+                <p>
+                  Preferred additions ·{' '}
+                  {found.portfolioComparison['proposed'].join(', ') ||
+                    'Keep the submitted portfolio'}
+                </p>
+              )}
+              <pre className="overflow-auto whitespace-pre-wrap">
+                {JSON.stringify(found.portfolioComparison, null, 2)}
+              </pre>
+            </details>
+          )}
           <DataTable
             label="Submission Order"
             rows={picks}

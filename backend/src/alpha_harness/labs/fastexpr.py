@@ -493,11 +493,67 @@ def graft(rng: random.Random, left: Node, sites: list[Path], taken: list[Node]) 
     return None if child == left else child
 
 
+def assignment_problems(tree: Node, reserved: AbstractSet[str]) -> list[str]:
+    statements = tree.args if tree.kind == "seq" else (tree,)
+    aliases = {s.value for s in statements if s.kind == "assign"}
+    seen: set[str] = set()
+    problems = []
+    for statement in statements:
+        referenced = data_fields(
+            statement.args[0] if statement.kind == "assign" else statement, grouping=True
+        )
+        problems.extend(
+            f"{name} is used before its assignment."
+            for name in sorted(set(referenced) & (aliases - seen))
+        )
+        if statement.kind == "assign":
+            name = statement.value
+            if (
+                name.casefold() in {"income", "value", "true", "false", "nan"}
+                or name in reserved
+                or name in seen
+            ):
+                problems.append(f"{name} is reserved or already defined. Choose a fresh alias.")
+            seen.add(name)
+    if statements[-1].kind == "assign":
+        problems.append("The final statement must return an expression.")
+    return problems
+
+
+def vector_problems(tree: Node, types: dict[str, str]) -> list[str]:
+    problems = []
+    for path, node, parent in walk_with_parents(tree):
+        if (
+            node.kind == "call"
+            and node.value.startswith("vec_")
+            and (
+                not node.args
+                or node.args[0].kind != "name"
+                or types.get(node.args[0].value) != "VECTOR"
+            )
+        ):
+            problems.append("A vec_ operator requires a direct, known VECTOR field.")
+        if (
+            node.kind == "name"
+            and types.get(node.value) == "VECTOR"
+            and (
+                parent is None
+                or parent.kind != "call"
+                or not parent.value.startswith("vec_")
+                or path[-1] != 0
+            )
+        ):
+            problems.append(
+                f"{node.value} is a VECTOR field: put it straight inside a vec_ operator."
+            )
+    return problems
+
+
 def validate(
     tree: Node, table: dict[str, OperatorInfo], known_names: AbstractSet[str]
 ) -> list[str]:
     """Why BRAIN would reject this tree, or nothing."""
-    problems: list[str] = []
+    problems = assignment_problems(tree, set(table) | set(known_names))
     nodes = walk_with_parents(tree)
     assigned = {node.value for _, node, _ in nodes if node.kind == "assign"}
     for path, node, parent in nodes:

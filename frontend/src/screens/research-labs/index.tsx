@@ -26,7 +26,7 @@ const ABOUT: Record<(typeof LAB_TABS)[number]['tab'], string> = {
   search: 'Writes one- and two-operator Alphas from the datasets you pick, steering to Sharpe.',
   template: 'Searches a template you type, with $variables for fields, values and operators.',
   evolution: 'Breeds new Alphas from seeds you pick, holding the last two years back as a test.',
-  'power-pool': 'An LLM writes Power Pool Alphas for the datasets you pick.',
+  'power-pool': 'Evaluate assistant-supplied ideas against a verified Power Pool profile.',
   'super-alpha': "Combines your submitted Alphas into SuperAlphas that pass BRAIN's checks.",
 }
 

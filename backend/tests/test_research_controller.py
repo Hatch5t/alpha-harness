@@ -585,7 +585,7 @@ class EvidenceTests(unittest.TestCase):
             validation_start="2025-01-01",
             validation_end="2025-12-31",
         )
-        series = {date(2025, 1, 1) + timedelta(days=i): (1000.0 + i, 0.0) for i in range(120)}
+        series = {date(2024, 9, 1) + timedelta(days=i): (1000.0 + i, 0.0) for i in range(300)}
         report = evidence.covariance_estimate(["a", "b"], {"a": series, "b": series}, spec)
         self.assertTrue(report["available"])
         self.assertAlmostEqual(sum(report["weights"].values()), 1.0)

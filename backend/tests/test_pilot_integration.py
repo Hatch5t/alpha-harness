@@ -69,10 +69,20 @@ class PilotIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.db,
             self.engine,
             self.endpoints,
-            SimpleNamespace(cached_operators=AsyncMock(return_value=runtime.OPERATORS)),
+            SimpleNamespace(
+                cached_settings_schema=AsyncMock(return_value={"region": {}}),
+                cached_operators=AsyncMock(return_value=runtime.OPERATORS),
+            ),
             on_change=AsyncMock(),
             alphas=SimpleNamespace(
-                catalog=None,
+                catalog=SimpleNamespace(
+                    query=AsyncMock(
+                        return_value=[
+                            {"field_id": "field_A", "field_type": "MATRIX"},
+                            {"field_id": "field_B", "field_type": "MATRIX"},
+                        ]
+                    )
+                ),
                 by_ids=AsyncMock(side_effect=lambda ids: {i: self.saved[i] for i in ids}),
                 with_families=AsyncMock(side_effect=lambda saved: saved),
             ),

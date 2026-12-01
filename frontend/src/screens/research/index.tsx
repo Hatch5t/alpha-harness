@@ -47,6 +47,8 @@ interface Candidate {
   original: string
   status: string
   reason: string | null
+  name?: string | null
+  description?: string | null
   hypothesisId: number
   provenance: Json
   quick: Json | null
@@ -84,14 +86,15 @@ interface Report extends Summary {
 const limitDefaults: Limits = {
   quick: 10,
   full: 2,
-  requests: 2,
-  tokens: 100000,
+  requests: 0,
+  tokens: 0,
   microusd: 0,
   requestsPerMinute: 10,
   concurrentBatches: 1,
 }
 const defaults: Spec = {
   model: '',
+  assistantInput: true,
   name: 'Grandmaster Research Campaign #1',
   mode: 'offline',
   profileId: 'general',
@@ -110,8 +113,8 @@ const defaults: Spec = {
   limits: {
     quick: 10,
     full: 2,
-    requests: 2,
-    tokens: 100000,
+    requests: 0,
+    tokens: 0,
     microusd: 0,
     requestsPerMinute: 10,
     concurrentBatches: 1,
@@ -129,10 +132,12 @@ const defaults: Spec = {
 const pretty = (value: unknown) => JSON.stringify(value, null, 2)
 const selectStyle = 'h-8 rounded border border-hairline bg-surface-2 px-2 text-body'
 
-export function ResearchScreen() {
+export function ResearchScreen({ powerPool = false }: { powerPool?: boolean } = {}) {
   const cache = useQueryClient()
   const [selected, setSelected] = useState<number | null>(null)
-  const [draft, setDraft] = useState<Spec>(defaults)
+  const [draft, setDraft] = useState<Spec>(
+    powerPool ? { ...defaults, purpose: 'power_pool', profileId: 'power_pool' } : defaults,
+  )
   const [advanced, setAdvanced] = useState('{}')
   const [plan, setPlan] = useState<Plan | null>(null)
   const [error, setError] = useState<unknown>(null)
@@ -150,6 +155,27 @@ export function ResearchScreen() {
   const options = useQuery({
     queryKey: ['research-options'],
     queryFn: () => http.get<Options>('/api/research/options'),
+  })
+  const archive = useQuery({
+    queryKey: ['research-archive'],
+    queryFn: () =>
+      http.get<{
+        asOf?: string
+        candidates: {
+          alphaId: string
+          name: string
+          description: string
+          validationExposure: string
+          nativeAssessment: { powerPool: string | null; regular: string; freshness: string }
+          submittedPowerPool: { correlation: number | null }
+          candidatePairs: Record<string, { verdict: string }>
+          productionCorrelation: number | null
+          localPortfolioWithCandidate?: {
+            evaluation: Record<string, { sharpe: number | null }>
+          } | null
+          localPortfolioWithoutCandidate?: Record<string, { sharpe: number | null }> | null
+        }[]
+      }>('/api/research/archive'),
   })
   const history = useQuery({
     queryKey: ['research-history'],
@@ -201,6 +227,7 @@ export function ResearchScreen() {
     return {
       ...draft,
       ...extra,
+      assistantInput: !imported,
       ...(imported
         ? { templates: imported.templates, templateSourceHash: imported.sourceHash }
         : {}),
@@ -245,11 +272,58 @@ export function ResearchScreen() {
           </Button>
         ))}
       </div>
+      {archive.data?.candidates.length ? (
+        <Panel
+          title="Saved candidate reports"
+          description={`Evidence snapshot · ${archive.data.asOf}`}
+        >
+          {archive.data.candidates.map((candidate) => (
+            <details key={candidate.alphaId}>
+              <summary>
+                {candidate.name} · {candidate.alphaId}
+              </summary>
+              <p>{candidate.description}</p>
+              <p>
+                Power Pool checks {candidate.nativeAssessment.powerPool ?? 'unknown'} · Regular{' '}
+                {candidate.nativeAssessment.regular} · {candidate.nativeAssessment.freshness} at the
+                snapshot
+              </p>
+              <p>
+                Correlation with the submitted Power Pool{' '}
+                {candidate.submittedPowerPool.correlation ?? 'unknown'} · Production{' '}
+                {candidate.productionCorrelation ?? 'unknown'}
+              </p>
+              <p>
+                Blocked after these candidates:{' '}
+                {Object.entries(candidate.candidatePairs)
+                  .filter(([, row]) => row.verdict === 'blocked')
+                  .map(([id]) => id)
+                  .join(', ') || 'none recorded'}
+              </p>
+              <p>
+                Later portfolio Sharpe at 5 bps, locally estimated:{' '}
+                {candidate.localPortfolioWithoutCandidate?.['5']?.sharpe?.toFixed(2) ?? 'unknown'}{' '}
+                before and{' '}
+                {candidate.localPortfolioWithCandidate?.evaluation['5']?.sharpe?.toFixed(2) ??
+                  'unknown'}{' '}
+                with this candidate. Period use was {candidate.validationExposure}.
+              </p>
+              <details>
+                <summary>Expression, settings and source evidence</summary>
+                <pre className="overflow-auto whitespace-pre-wrap">{pretty(candidate)}</pre>
+              </details>
+            </details>
+          ))}
+          <a href="/api/research/archive" download="candidate-report.json">
+            Download reports and portfolio comparison
+          </a>
+        </Panel>
+      ) : null}
       {selected === null ? (
         <>
           <Panel
             title="New research campaign"
-            description="Offline mode uses deterministic fixtures and never calls BRAIN or an LLM. Live mode requires separate, explicit spending approvals."
+            description="Ask the assistant to add candidates to your campaign. Offline mode uses synthetic data. Live simulations require an approved budget."
           >
             <div className="grid gap-4 md:grid-cols-2">
               <Field label="Name">
@@ -353,30 +427,10 @@ export function ResearchScreen() {
                   }
                 />
               </Field>
-              <Field label="Configured model">
-                <select
-                  className={selectStyle}
-                  value={draft.model ?? ''}
-                  onChange={(e) => update({ model: e.target.value })}
-                >
-                  <option value="">
-                    {draft.mode === 'offline'
-                      ? 'Synthetic generator'
-                      : 'Choose an existing configured model'}
-                  </option>
-                  {options.data?.models.map((m) => (
-                    <option key={m.ref} value={m.ref}>
-                      {m.ref}
-                    </option>
-                  ))}
-                </select>
-              </Field>
             </div>
             <div className="mt-4 grid gap-3 sm:grid-cols-3 lg:grid-cols-6">
-              {(
-                ['quick', 'full', 'requests', 'tokens', 'microusd', 'requestsPerMinute'] as const
-              ).map((key) => (
-                <Field key={key} label={key === 'microusd' ? 'Maximum cost (micro USD)' : key}>
+              {(['quick', 'full', 'concurrentBatches'] as const).map((key) => (
+                <Field key={key} label={key}>
                   <Input
                     type="number"
                     min={0}
@@ -395,13 +449,10 @@ export function ResearchScreen() {
               ))}
             </div>
             <details className="mt-4">
-              <summary>Advanced research design, pricing, profiles and imported templates</summary>
+              <summary>Advanced research design and imported templates</summary>
               <p className="my-2 text-body text-ink-subtle">
-                Override fields with JSON: neutralization, datasetIds, purpose, cycles,
-                explorationFraction, promotionWeights, expectedTheme, pricing, componentGroup or
-                acceptStructuralRepairs. Live LLM generation requires pricing with
-                inputMicrousdPerMillion, outputMicrousdPerMillion, source and verifiedOn. Use the
-                highest applicable rates; zero is an explicit claim of free pricing.
+                Set datasets, promotion weights, trading costs and validation windows. The assistant
+                supplies hypotheses and expressions directly to the campaign.
               </p>
               <Field label="Advanced configuration JSON">
                 <Textarea
@@ -592,7 +643,7 @@ export function ResearchScreen() {
                   recovery draft makes no provider calls and requires a new live approval.
                 </p>
                 <a className="text-accent" href="/ai">
-                  Open LLM Integration
+                  Historical provider configuration
                 </a>
                 <Button
                   disabled={busy}
@@ -720,10 +771,11 @@ export function ResearchScreen() {
             {rankedCandidates.map((c) => (
               <article className="mt-4 border-t border-hairline pt-3" key={c.id}>
                 <p>
-                  <strong>Candidate {c.id}</strong> · hypothesis {c.hypothesisId} · {c.status} ·{' '}
-                  {c.evidence?.recommendation ?? 'not eligible for approval'}
+                  <strong>{c.name ?? `Candidate ${c.id}`}</strong> · hypothesis {c.hypothesisId} ·{' '}
+                  {c.status} · {c.evidence?.recommendation ?? 'not eligible for approval'}
                 </p>
                 <code className="block break-words text-body">{c.expression}</code>
+                {c.description && <p>{c.description}</p>}
                 <p className="text-ink-subtle">
                   {c.reason} {c.evidence?.reasons.join(' ')}
                 </p>

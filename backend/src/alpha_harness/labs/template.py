@@ -162,6 +162,9 @@ def template_problems(tree: Node, table: dict[str, OperatorInfo]) -> list[str]:
         for _, node in walk(tree)
         if node.kind == "assign" and node.value.startswith("$")
     ]
+    from .fastexpr import assignment_problems
+
+    found.extend(assignment_problems(tree, set(table)))
     if holes(tree):
         found.append(f"Replace each {HOLE} with a signal.")
     found.extend(_calls(tree, table))

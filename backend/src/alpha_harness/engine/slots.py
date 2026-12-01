@@ -235,6 +235,9 @@ class BatchEngine:
                     select(DispatchIntent).where(DispatchIntent.key.in_(intent_keys or []))
                 )
             }
+            from .lifecycle import configuration_key
+
+            configurations = [configuration_key(request.to_wire()) for request in moded]
             hashes = [request_hash(request) for request in moded]
             # A request made Quick is answered as well by a Full Alpha of the same point, which
             # is worth more: it can be submitted. Never the other way round.
@@ -264,6 +267,32 @@ class BatchEngine:
                 ).tuples():
                     in_flight.setdefault(digest, record_id)
 
+            # Also match earlier routes and older wire formatting. Keep immutable intent
+            # hashes and the original request, including all execution/risk settings.
+            for chunk in itertools.batched(set(configurations), ENQUEUE_CHUNK, strict=False):
+                rows = await session.execute(
+                    select(
+                        SimulationRecord.configuration_key,
+                        SimulationRecord.id,
+                        SimulationRecord.status,
+                        SimulationRecord.alpha_id,
+                    )
+                    .where(
+                        SimulationRecord.configuration_key.in_(chunk),
+                        ~SimulationRecord.task.startswith("research-offline-"),
+                        SimulationRecord.is_batch.is_(False),
+                        SimulationRecord.status.in_(
+                            [*ACTIVE, SimStatus.COMPLETE, SimStatus.WARNING, SimStatus.SKIPPED]
+                        ),
+                    )
+                    .order_by(SimulationRecord.id)
+                )
+                for config, record_id, status, alpha_id in rows:
+                    if status in ACTIVE:
+                        in_flight.setdefault(config, record_id)
+                    elif alpha_id:
+                        known.setdefault(config, alpha_id)
+
             # (index, hash, status, alpha id, the row: new, or an existing row's id)
             plan: list[tuple[int, str, SimStatus, str | None, int | SimulationRecord]] = []
             for index, (request, digest, full) in enumerate(zip(moded, hashes, fulls, strict=True)):
@@ -290,8 +319,15 @@ class BatchEngine:
                         record.message = None
                     plan.append((index, digest, SimStatus.SKIPPED, record.alpha_id, record.id))
                     continue
-                if full in known or digest in known:
-                    alpha_id = known[full] if full in known else known[digest]
+                config = configurations[index]
+                if full in known or digest in known or config in known:
+                    alpha_id = (
+                        known[full]
+                        if full in known
+                        else known[digest]
+                        if digest in known
+                        else known[config]
+                    )
                     record = new_record(
                         request,
                         task=task,
@@ -302,10 +338,10 @@ class BatchEngine:
                     )
                     session.add(record)
                     plan.append((index, digest, SimStatus.SKIPPED, alpha_id, record))
-                elif digest in in_flight:
+                elif config in in_flight or digest in in_flight:
                     # Same payload still queued or running (possibly from earlier in this
                     # call): share that row, so its result reaches both callers for one run.
-                    shared = in_flight[digest]
+                    shared = in_flight[config] if config in in_flight else in_flight[digest]
                     if not allow_uncertain_retry:
                         if isinstance(shared, int):
                             await session.execute(
@@ -324,6 +360,7 @@ class BatchEngine:
                         allow_uncertain_retry=allow_uncertain_retry,
                     )
                     session.add(record)
+                    in_flight[config] = record
                     in_flight[digest] = record
                     plan.append((index, digest, SimStatus.QUEUED, None, record))
             await session.flush()
@@ -1033,13 +1070,13 @@ class BatchEngine:
                 {},
                 {},
                 fallback_message=(
-                    parent.message or f"The batch ended {parent.status} before it ran."
+                    f"Unattributed batch {parent.status}; no child result. {parent.message or ''}"
                 )
                 if ended_badly
                 else "The batch finished but BRAIN listed no child simulations.",
                 child_status=SimStatus.CANCELLED
                 if parent.status == SimStatus.CANCELLED
-                else SimStatus.ERROR,
+                else SimStatus.ORPHANED,
             )
             await self._mark_expanded(parent.id)
             return
@@ -1138,7 +1175,7 @@ class BatchEngine:
         outcomes: dict[str, Outcome],
         *,
         fallback_message: str | None = None,
-        child_status: SimStatus = SimStatus.ERROR,
+        child_status: SimStatus = SimStatus.ORPHANED,
     ) -> None:
         landed: list[str] = []
         async with self.db.session() as session:
@@ -1148,9 +1185,20 @@ class BatchEngine:
                     message = (
                         fallback_message or "BRAIN did not report a result for this simulation."
                     )
-                    await finish(
-                        session, record, Outcome("finished", child_status, message=message)
-                    )
+                    if child_status == SimStatus.ORPHANED:
+                        # Reconcile each unresolved child against BRAIN without resending.
+                        await transition(
+                            session,
+                            record.id,
+                            from_=ACTIVE,
+                            status=SimStatus.ORPHANED,
+                            allow_uncertain_retry=False,
+                            message=message,
+                        )
+                    else:
+                        await finish(
+                            session, record, Outcome("finished", child_status, message=message)
+                        )
                     continue
 
                 outcome = outcomes[found["platform_id"]]

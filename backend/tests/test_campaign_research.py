@@ -148,7 +148,9 @@ class CampaignApiTests(unittest.IsolatedAsyncioTestCase):
                 by_ids=AsyncMock(
                     side_effect=lambda ids: {a: self.stored[a] for a in ids if a in self.stored}
                 ),
-                submitted_members=AsyncMock(return_value=[]),
+                submitted_members=AsyncMock(
+                    return_value=[{"alpha_id": "baseline", "date_submitted": "2020-01-01"}]
+                ),
                 series=AsyncMock(return_value=fake_series()),
                 pnl_grid=AsyncMock(return_value=([], [], np.empty((0, 0)))),
             ),

@@ -132,6 +132,21 @@ async def send_parked(optimizer: Optimizer, row: Study, batch: Sequence[Trial]) 
                     "visualization": False,
                 }
     requests = [request_of(t) for t in batch]
+    if row.sampler in {TEMPLATE_SAMPLER, POWER_POOL_SAMPLER}:
+        from .dispatch_validation import preflight
+
+        issues = await preflight(optimizer, requests, power_pool=row.sampler == POWER_POOL_SAMPLER)
+        valid = []
+        for trial, request, reasons in zip(batch, requests, issues, strict=True):
+            if reasons:
+                trial.state, trial.finished_at = TrialState.FAIL, utcnow()
+                trial.message = "Local preflight: " + " ".join(reasons)
+            else:
+                valid.append((trial, request))
+        batch = [trial for trial, _ in valid]
+        requests = [request for _, request in valid]
+        if not batch:
+            return 0
     if pilot:
         result = await optimizer.engine.enqueue(
             requests,
@@ -140,7 +155,11 @@ async def send_parked(optimizer: Optimizer, row: Study, batch: Sequence[Trial]) 
             intent_keys=[f"pilot:{row.id}:{row.created_at.isoformat()}:{t.number}" for t in batch],
         )
     else:
-        result = await optimizer.engine.enqueue(requests, task=row.task)
+        result = await optimizer.engine.enqueue(
+            requests,
+            task=row.task,
+            allow_uncertain_retry=row.sampler not in {TEMPLATE_SAMPLER, POWER_POOL_SAMPLER},
+        )
     outcomes = result.get("outcomes", [])
     if len(outcomes) != len(batch):
         raise ValueError("Engine outcomes do not match the requested trial count.")

@@ -112,9 +112,21 @@ class PowerPoolRuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.db,
             self.engine,
             SimpleNamespace(),
-            SimpleNamespace(cached_operators=AsyncMock(return_value=OPERATORS)),
+            SimpleNamespace(
+                cached_settings_schema=AsyncMock(return_value={"region": {}}),
+                cached_operators=AsyncMock(return_value=OPERATORS),
+            ),
             on_change=AsyncMock(),
-            alphas=SimpleNamespace(catalog=None),
+            alphas=SimpleNamespace(
+                catalog=SimpleNamespace(
+                    query=AsyncMock(
+                        return_value=[
+                            {"field_id": "field_A", "field_type": "MATRIX"},
+                            {"field_id": "field_B", "field_type": "MATRIX"},
+                        ]
+                    )
+                )
+            ),
         )
         optimizer.llm = self.llm
         return optimizer

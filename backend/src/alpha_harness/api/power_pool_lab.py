@@ -97,6 +97,17 @@ async def options(state: State) -> PowerPoolOptions:
 
 
 async def _plan(body: PowerPoolRequest, state: Any) -> dict[str, Any]:
+    if getattr(state, "optimizer", None) is not None and state.optimizer.llm is None:
+        return {
+            "fields": 0,
+            "universes": [],
+            "neutralizations": [],
+            "llmCalls": 0,
+            "prompt": None,
+            "problems": ["Use Research Campaigns with Power Pool purpose and assistant input."],
+            "warnings": [],
+            "model": "",
+        }
     problems: list[str] = []
     warnings: list[str] = []
     if body.controlled_pilot:
