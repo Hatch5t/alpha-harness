@@ -105,12 +105,7 @@ export interface paths {
         put?: never;
         /**
          * Write Description
-         * @description A Power Pool description in BRAIN's template, by the model chosen in Settings.
-         *
-         *     The model sees the expression and only the fields and operators it uses, each with BRAIN's
-         *     own description. Nothing is saved: the page puts it in the editor, and Save sends it.
-         *     Automatic, the choice when none is made, takes whichever model a Key can run that has the
-         *     most requests left today.
+         * @description Return the assistant's saved draft for the exact expression on this alpha.
          */
         post: operations["write_description_api_alphas__alpha_id__description_post"];
         delete?: never;
@@ -1560,6 +1555,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/research/archive": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Archived Report
+         * @description Optional evidence archive produced by the offline replay command.
+         */
+        get: operations["archived_report_api_research_archive_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/research/global-budget": {
         parameters: {
             query?: never;
@@ -1570,6 +1585,40 @@ export interface paths {
         get?: never;
         /** Global Budget */
         put: operations["global_budget_api_research_global_budget_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/research/history": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Experiment History */
+        get: operations["experiment_history_api_research_history_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/research/library": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Historical Library */
+        get: operations["historical_library_api_research_library_get"];
+        put?: never;
         post?: never;
         delete?: never;
         options?: never;
@@ -1655,6 +1704,23 @@ export interface paths {
         /** Report */
         get: operations["report_api_research__campaign_id__get"];
         put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/research/{campaign_id}/assistant-input": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Assistant Input */
+        put: operations["assistant_input_api_research__campaign_id__assistant_input_put"];
         post?: never;
         delete?: never;
         options?: never;
@@ -2793,6 +2859,43 @@ export interface components {
             /** Resetsinseconds */
             resetsInSeconds: number | null;
         };
+        /** AssistantBatch */
+        AssistantBatch: {
+            /** Alphas */
+            alphas: components["schemas"]["AssistantProposal"][];
+            /** Datasetid */
+            datasetId: string;
+            /** Hypotheses */
+            hypotheses: components["schemas"]["Hypothesis"][];
+        };
+        /** AssistantInput */
+        AssistantInput: {
+            /** Batches */
+            batches: components["schemas"]["AssistantBatch"][];
+            /** Cycle */
+            cycle: number;
+            /** Inspectedperiods */
+            inspectedPeriods?: components["schemas"]["InspectedPeriod"][];
+        };
+        /** AssistantProposal */
+        AssistantProposal: {
+            /** Description */
+            description: string;
+            /** Expression */
+            expression: string;
+            /** Fieldreasons */
+            fieldReasons?: {
+                [key: string]: string;
+            };
+            /** Hypothesis */
+            hypothesis: number;
+            /** Librarytemplateid */
+            libraryTemplateId?: number | null;
+            /** Name */
+            name: string;
+            /** Parentcandidateid */
+            parentCandidateId?: number | null;
+        };
         /** Authorization */
         Authorization: {
             /**
@@ -2987,6 +3090,11 @@ export interface components {
              * @default false
              */
             acceptStructuralRepairs: boolean;
+            /**
+             * Assistantinput
+             * @default false
+             */
+            assistantInput: boolean;
             /** Baselineids */
             baselineIds?: string[];
             /** Componentgroup */
@@ -3084,6 +3192,7 @@ export interface components {
              * @default
              */
             revisionReason: string;
+            simulationSettings?: components["schemas"]["SimulationSettings"] | null;
             /** Templatesourcehash */
             templateSourceHash?: string | null;
             /** Templates */
@@ -3831,6 +3940,49 @@ export interface components {
             version: string;
             /** Websocketclients */
             websocketClients: number;
+        };
+        /** Hypothesis */
+        Hypothesis: {
+            /** Assumptions */
+            assumptions: string[];
+            /** Direction */
+            direction: string;
+            /**
+             * Estimatedsimulations
+             * @default 10
+             */
+            estimatedSimulations: number;
+            /** Failureregimes */
+            failureRegimes: string[];
+            /** Falsificationtests */
+            falsificationTests: string[];
+            /** Family */
+            family: string;
+            /** Fieldsrequired */
+            fieldsRequired: string[];
+            /** Horizon */
+            horizon: string;
+            /** Independence */
+            independence: string;
+            /** Mechanism */
+            mechanism: string;
+            /** Riskfactors */
+            riskFactors: string[];
+        };
+        /** InspectedPeriod */
+        InspectedPeriod: {
+            /**
+             * End
+             * Format: date
+             */
+            end: string;
+            /** Source */
+            source: string;
+            /**
+             * Start
+             * Format: date
+             */
+            start: string;
         };
         /** KeyFailed */
         KeyFailed: {
@@ -5397,6 +5549,83 @@ export interface components {
             /** Universe */
             universe: string | null;
         };
+        /**
+         * SimulationSettings
+         * @description The settings block of a simulation request.
+         *
+         *     Only ``instrument_type``/``region``/``universe``/``delay`` are universally required;
+         *     the rest carry platform defaults. Validate combinations against
+         *     ``OPTIONS /simulations`` rather than trusting these types.
+         */
+        SimulationSettings: {
+            /** Componentactivation */
+            componentActivation?: string | null;
+            /**
+             * Decay
+             * @default 0
+             */
+            decay: number;
+            /** Delay */
+            delay: number;
+            /**
+             * Instrumenttype
+             * @default EQUITY
+             */
+            instrumentType: string;
+            /**
+             * Language
+             * @default FASTEXPR
+             */
+            language: string;
+            /** Maxposition */
+            maxPosition?: string | null;
+            /** Maxtrade */
+            maxTrade?: string | null;
+            /**
+             * Nanhandling
+             * @default ON
+             */
+            nanHandling: string;
+            /**
+             * Neutralization
+             * @default NONE
+             */
+            neutralization: string;
+            /**
+             * Pasteurization
+             * @default ON
+             */
+            pasteurization: string;
+            /** Region */
+            region: string;
+            /** Selectionhandling */
+            selectionHandling?: string | null;
+            /** Selectionlimit */
+            selectionLimit?: number | null;
+            /** Simulationmode */
+            simulationMode?: string | null;
+            /** Testperiod */
+            testPeriod?: string | null;
+            /**
+             * Truncation
+             * @default 0.08
+             */
+            truncation: number;
+            /**
+             * Unithandling
+             * @default VERIFY
+             */
+            unitHandling: string;
+            /** Universe */
+            universe: string;
+            /**
+             * Visualization
+             * @default false
+             */
+            visualization: boolean;
+        } & {
+            [key: string]: unknown;
+        };
         /** SourceSettings */
         SourceSettings: {
             /** Decay */
@@ -5470,6 +5699,10 @@ export interface components {
             candidates: number;
             /** Picks */
             picks: components["schemas"]["SubmissionPick"][];
+            /** Portfoliocomparison */
+            portfolioComparison?: {
+                [key: string]: unknown;
+            } | null;
             /** Unmeasured */
             unmeasured: string[];
         };
@@ -8664,6 +8897,28 @@ export interface operations {
             };
         };
     };
+    archived_report_api_research_archive_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
     global_budget_api_research_global_budget_put: {
         parameters: {
             query?: never;
@@ -8695,6 +8950,62 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    experiment_history_api_research_history_get: {
+        parameters: {
+            query?: {
+                after?: number;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    historical_library_api_research_library_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    }[];
                 };
             };
         };
@@ -8836,6 +9147,43 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    assistant_input_api_research__campaign_id__assistant_input_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                campaign_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AssistantInput"];
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {

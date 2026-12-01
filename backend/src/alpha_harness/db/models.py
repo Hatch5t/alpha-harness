@@ -178,6 +178,8 @@ class SimulationRecord(Base):
     payload: Mapped[dict[str, Any]] = mapped_column(JSON)
     expression: Mapped[str | None] = mapped_column(Text)
 
+    configuration_key: Mapped[str | None] = mapped_column(String(64), index=True)
+
     # Batch-packing key: children of one multi-simulation must agree on all of these.
     sim_type: Mapped[str] = mapped_column(String(16), default="REGULAR")
     instrument_type: Mapped[str] = mapped_column(String(16), default=INSTRUMENT_TYPE)
@@ -367,6 +369,8 @@ class Template(Base):
     description: Mapped[str | None] = mapped_column(Text)
     source: Mapped[str] = mapped_column(Text)
     parsed: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    library_key: Mapped[str | None] = mapped_column(String(64), unique=True, index=True)
+    historical_source: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     origin: Mapped[str] = mapped_column(String(16), default="human")  # human | llm
     tags: Mapped[list[Any]] = mapped_column(JSON, default=list)
     created_at: Mapped[datetime] = mapped_column(UtcDateTime, default=utcnow)
@@ -415,6 +419,7 @@ class Study(Base):
 
     __tablename__ = "study"
 
+    inspected_windows: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(128), unique=True)
     template_id: Mapped[int | None] = mapped_column(ForeignKey("template.id", ondelete="SET NULL"))

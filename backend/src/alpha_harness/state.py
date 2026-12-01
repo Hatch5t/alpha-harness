@@ -116,7 +116,7 @@ class AppState:
             alphas=self.alphas,
             backfill=self.backfill,
         )
-        self.optimizer.llm = self.llm
+        # The research scheduler has no external generation capability.
         self.research = ResearchService(self)
 
         self._renew_lock = asyncio.Lock()

@@ -310,15 +310,13 @@ def match_children(
     resolved: dict[int, dict[str, Any]] = {}
     unmatched: list[tuple[str, dict[str, Any]]] = []
     for child_id, body in children:
-        match = next(
-            (
-                record_id
-                for record_id, payload in payloads.items()
-                if record_id not in resolved and _asked_for(payload, body)
-            ),
-            None,
-        )
-        if match is not None:
+        matches = [
+            record_id
+            for record_id, payload in payloads.items()
+            if record_id not in resolved and _asked_for(payload, body)
+        ]
+        if len(matches) == 1:
+            match = matches[0]
             resolved[match] = {"platform_id": child_id, "body": body}
         else:
             unmatched.append((child_id, body))
@@ -326,8 +324,16 @@ def match_children(
     if not positional:
         return resolved
     leftovers = [record_id for record_id in payloads if record_id not in resolved]
-    for record_id, (child_id, body) in zip(leftovers, unmatched, strict=False):
-        resolved[record_id] = {"platform_id": child_id, "body": body, "positional": True}
+    if len(leftovers) != 1 or len(unmatched) != 1:
+        return resolved
+    record_id, (child_id, body) = leftovers[0], unmatched[0]
+    # A body carrying conflicting code/settings is evidence against this attribution.
+    if any(body.get(key) for key in ("regular", "selection", "combo")) or any(
+        key in (body.get("settings") or {}) and not same_value(value, body["settings"][key])
+        for key, value in (payloads[record_id].get("settings") or {}).items()
+    ):
+        return resolved
+    resolved[record_id] = {"platform_id": child_id, "body": body, "positional": True}
     return resolved
 
 

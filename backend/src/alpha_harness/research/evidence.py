@@ -118,6 +118,15 @@ def covariance_estimate(
             "observations": len(days),
             "reason": "Insufficient aligned validation observations.",
         }
+    train = sorted(
+        d for d in common if d < spec.validation_start - timedelta(days=spec.embargo_days)
+    )
+    if len(train) < spec.min_observations:
+        return {
+            "available": False,
+            "reason": "Insufficient pre-validation estimation history.",
+            "trainingDays": len(train),
+        }
     values = (
         np.array(
             [
@@ -125,22 +134,40 @@ def covariance_estimate(
                     clean[key][d][0] - clean[key][d][1] * metrics.BOOK_SIZE * spec.cost_bps / 10_000
                     for key in ids
                 ]
-                for d in days
+                for d in [*train, *days]
             ]
         )
         / metrics.BOOK_SIZE
     )
-    cov = np.atleast_2d(np.cov(values, rowvar=False))
+    training, later = values[: len(train)], values[len(train) :]
+    cov = np.atleast_2d(np.cov(training, rowvar=False))
     shrunk = 0.8 * cov + 0.2 * np.diag(np.diag(cov))
     ridge = max(float(np.trace(shrunk)) / len(ids) * 0.01, 1e-12)
     weights = np.linalg.solve(shrunk + np.eye(len(ids)) * ridge, np.ones(len(ids)))
     weights = np.maximum(weights, 0)
     weights = weights / weights.sum() if weights.sum() > 0 else np.full(len(ids), 1 / len(ids))
-    returns = values @ weights
+    returns = later @ weights
     sd = float(returns.std(ddof=1))
     return {
         "available": True,
         "observations": len(days),
+        "trainingDays": len(train),
+        "trainingEnd": train[-1].isoformat(),
+        "evaluationStart": days[0].isoformat(),
+        "evaluationEnd": days[-1].isoformat(),
+        "annualVolatility": sd * math.sqrt(metrics.TRADING_DAYS),
+        "betaToEqualWeightBaseline": float(
+            np.cov(later[:, -1], later[:, :-1].mean(axis=1))[0, 1]
+            / later[:, :-1].mean(axis=1).var(ddof=1)
+        )
+        if len(ids) > 1 and later[:, :-1].mean(axis=1).var(ddof=1) > 0
+        else None,
+        "lagOneAutocorrelation": float(np.corrcoef(returns[1:], returns[:-1])[0, 1])
+        if returns[1:].std() and returns[:-1].std()
+        else None,
+        "last20SessionVolatility": float(
+            returns[-20:].std(ddof=1) * math.sqrt(metrics.TRADING_DAYS)
+        ),
         "shrinkage": 0.2,
         "regularization": ridge,
         "weights": dict(zip(ids, weights.tolist(), strict=True)),
@@ -148,7 +175,9 @@ def covariance_estimate(
         if sd
         else None,
         "label": (
-            "Historical covariance estimate on aligned validation dates; not untouched performance."
+            "Local covariance fit before embargo. Clipped nonnegative weights "
+            "sum to one and stay fixed for later evaluation. Common dates, "
+            "gross-book normalization and linear turnover costs."
         ),
     }
 
@@ -273,6 +302,17 @@ def assess(
         )
     result |= {
         "fullEligibilityObserved": full_eligible,
+        "correlationAssessments": {
+            "submittedPowerPool": (pool_rows or {}).get(alpha_id),
+            "proposedCandidates": [r for r in correlation_rows if r["alphaId"] in other_selected],
+            "production": row.get("prod_correlation"),
+        },
+        "grossValidationStats": _stats(daily, validation, 0),
+        "nativeChecks": recorded,
+        "searchHistoryCoverage": (
+            "Multiple-testing adjustment covers this campaign only. Imported, "
+            "external and unrecorded searches have unknown exposure."
+        ),
         "failureClass": failure_class,
         "synthetic": spec.mode == "offline",
         "correlations": correlation_rows,

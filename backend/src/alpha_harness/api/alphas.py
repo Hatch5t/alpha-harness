@@ -12,17 +12,14 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Query
 from pydantic import BaseModel, Field, RootModel
-from sqlalchemy import delete
+from sqlalchemy import delete, or_, select
 
-from .. import preferences
 from ..brain.errors import BrainError
 from ..brain.platform import PLATFORM_ALPHA_URL
 from ..brain.settings_schema import chosen_labels
-from ..db.models import BrainCache, utcnow
-from ..labs.fastexpr import ParseError, data_fields, parse
-from ..llm.prompts import POWER_POOL_DESCRIPTION
+from ..db.models import BrainCache, ResearchCandidate, Trial, utcnow
+from ..labs.fastexpr import parse
 from ..schemas import Out
-from ..tools import description
 from ..vault.yields import checks_of
 from .deps import State, refuse
 
@@ -297,107 +294,57 @@ async def update_properties(alpha_id: str, body: AlphaProperties, state: State) 
     }
     if body.description and body.description.strip():
         patch["regular"] = {"description": body.description}
-    updated = await state.endpoints.update_alpha(alpha_id, patch)
-    if not updated.get("id"):
-        updated = await state.endpoints.alpha_body(alpha_id)
+    patch = {k: v for k, v in patch.items() if k in body.model_fields_set or k == "regular"}
+    before = await state.endpoints.alpha_body(alpha_id)
+    expected = {k: patch.get(k, before.get(k)) for k in ("name", "category", "color", "tags")}
+    if patch:
+        await state.endpoints.update_alpha(alpha_id, patch)
+    updated = await state.endpoints.alpha_body(alpha_id)
+    if any(updated.get(k) != value for k, value in expected.items()) or (
+        "regular" in patch and (updated.get("regular") or {}).get("description") != body.description
+    ):
+        raise refuse(
+            409,
+            "properties_changed",
+            (
+                "BRAIN's saved properties differ from the requested update. "
+                "Reload the alpha before editing again."
+            ),
+        )
     await _store(state, f"alpha:{alpha_id}", updated)
     return await _info(state, alpha_id, updated)
 
 
 @router.post("/{alpha_id}/description")
 async def write_description(alpha_id: str, state: State) -> AlphaDescription:
-    """A Power Pool description in BRAIN's template, by the model chosen in Settings.
-
-    The model sees the expression and only the fields and operators it uses, each with BRAIN's
-    own description. Nothing is saved: the page puts it in the editor, and Save sends it.
-    Automatic, the choice when none is made, takes whichever model a Key can run that has the
-    most requests left today.
-    """
-    runnable = await state.llm.runnable()
-    chosen = (await preferences.load(state.db)).description_model
-    if not runnable:
-        raise refuse(
-            400,
-            "no_api_key",
-            "Write with AI needs a model one of your Keys can run. Add a Key, and set up a "
-            "model for it, under LLM Integration.",
-        )
-    if chosen and chosen not in {m["ref"] for m in runnable}:
-        info = state.llm.registry.get(chosen)
-        raise refuse(
-            400,
-            "no_api_key",
-            f"{chosen} is no longer set up. Choose another model in Settings › Alphas."
-            if info is None
-            else f"{info.id} can't run: no enabled Key for it. Add one under LLM Integration, "
-            "or choose another model in Settings › Alphas.",
-        )
+    """Return the assistant's saved draft for the exact expression on this alpha."""
     body, _ = await _cached(
         state, f"alpha:{alpha_id}", lambda: state.endpoints.alpha_body(alpha_id), refresh=False
     )
-    code = (body.get("regular") or {}).get("code")
-    try:
-        tree = parse(code) if isinstance(code, str) else None
-    except ParseError:
-        tree = None
-    if tree is None or not isinstance(code, str):
-        raise refuse(
-            422,
-            "unreadable_expression",
-            f"{alpha_id} has no expression this app can read, so there is nothing to describe.",
+    regular = body.get("regular")
+    code = regular.get("code") if isinstance(regular, dict) else regular
+    async with state.db.session() as session:
+        rows = await session.scalars(
+            select(ResearchCandidate)
+            .join(
+                Trial,
+                or_(
+                    Trial.id == ResearchCandidate.quick_trial_id,
+                    Trial.id == ResearchCandidate.full_trial_id,
+                ),
+            )
+            .where(Trial.alpha_id == alpha_id)
+            .order_by(ResearchCandidate.id.desc())
         )
-    fields = data_fields(tree, grouping=True)
-    known = await state.queries.described(fields, str((body.get("settings") or {}).get("region")))
-    listed = await state.metadata.cached_operators() or await state.metadata.refresh_operators()
-    by_name = {str(o.get("name")): o for o in listed}
-    user = description.message(
-        code,
-        [
-            {
-                "name": name,
-                "type": (known.get(name) or {}).get("field_type"),
-                "description": (known.get(name) or {}).get("description"),
-            }
-            for name in fields
-        ],
-        [by_name.get(name) or {"name": name} for name in description.operators_in(tree)],
+        for row in rows:
+            draft = (row.provenance.get("assistant") or {}).get("description")
+            if draft and isinstance(code, str) and parse(row.original) == parse(code):
+                return AlphaDescription(description=draft, model="assistant", tokens=0)
+    raise refuse(
+        409,
+        "assistant_input_needed",
+        "Assistant input needed. No saved draft matches this alpha expression.",
     )
-    tokens = 0
-    # A part too short is asked for once more, naming it: free models often stop early.
-    retried = False
-    while True:
-        answer = await state.llm.generate(
-            system=POWER_POOL_DESCRIPTION,
-            user=user,
-            model_ref=chosen or str(runnable[0]["ref"]),
-            response_schema=description.SCHEMA,
-            temperature=0.3,
-        )
-        tokens += answer.total_tokens
-        written = description.read(answer.text)
-        if written is None:
-            raise refuse(
-                502,
-                "not_in_template",
-                f"{answer.model} did not answer in the template. Try again, or choose another "
-                "model in Settings › Alphas.",
-            )
-        if not (short := description.short(written)):
-            break
-        if retried:
-            raise refuse(
-                502,
-                "too_short",
-                f"{answer.model} wrote fewer than {description.MIN_PART} characters for "
-                f"{', '.join(short)}, twice. Try again, or choose another model in "
-                "Settings › Alphas.",
-            )
-        retried = True
-        user += (
-            f"\n\nYour last answer was too short for {', '.join(short)}. Each part needs at "
-            f"least {description.MIN_PART} characters."
-        )
-    return AlphaDescription(description=written, model=answer.model, tokens=tokens)
 
 
 @router.get("/{alpha_id}/check")

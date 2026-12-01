@@ -31,13 +31,13 @@ from ..tasks import spawn
 from . import scheduler, search
 from .fastexpr import (
     ParseError,
+    data_fields,
     operator_count,
     operator_table,
     parse,
     render,
     validate,
-    walk,
-    walk_with_parents,
+    vector_problems,
 )
 from .objectives import FAILURE
 from .params import PowerPoolParams, params_of
@@ -202,31 +202,14 @@ def check(
         raise Rejected(problems[0])
     if enforce_power_pool and (count := operator_count(tree)) > POWER_POOL_MAX_OPERATORS:
         raise Rejected(f"{count} operators; Power Pool allows {POWER_POOL_MAX_OPERATORS}.")
-    used = frozenset(n.value for _, n in walk(tree) if n.kind == "name" and n.value in ctx.names)
+    used = frozenset(data_fields(tree, grouping=True))
     data = sorted(used - set(GROUPING_FIELDS))
     if enforce_power_pool and len(data) > POWER_POOL_MAX_FIELDS:
         raise Rejected(f"{len(data)} data fields ({', '.join(data)}); Power Pool allows 3.")
     if not used & (ctx.own - set(GROUPING_FIELDS)):
         raise Rejected(f"Uses no field of {ctx.id}.")
-    for _, node, parent in walk_with_parents(tree):
-        if (
-            node.kind == "call"
-            and node.value.startswith("vec_")
-            and (
-                not node.args
-                or node.args[0].kind != "name"
-                or ctx.types.get(node.args[0].value) != "VECTOR"
-            )
-        ):
-            raise Rejected("A vec_ operator requires a direct, known VECTOR field.")
-        if (
-            node.kind == "name"
-            and ctx.types.get(node.value) == "VECTOR"
-            and (parent is None or parent.kind != "call" or not parent.value.startswith("vec_"))
-        ):
-            raise Rejected(
-                f"{node.value} is a VECTOR field: put it straight inside a vec_ operator."
-            )
+    if problems := vector_problems(tree, ctx.types):
+        raise Rejected(problems[0])
     return render(tree), used
 
 
@@ -412,6 +395,19 @@ async def refill(optimizer: Optimizer, row: Study, want: int, waiting: bool) -> 
             ).all()
         )
         run = params_of(row, PowerPoolParams)
+        if optimizer.llm is None:
+            # Drain existing expressions before requesting any new reasoning.
+            if ready and want > 0:
+                return await scheduler.send_parked(
+                    optimizer, row, select_pending(ready, want, run.hypothesis, {})
+                )
+            if not (waiting or ready):
+                if run.pilot and await stage_promotions(optimizer, row.id):
+                    return 0
+                await scheduler.finish(
+                    optimizer, row.id, StudyStatus.PAUSED, "Assistant input needed."
+                )
+            return 0
         llm = run.llm
         calls = int(llm.get("calls") or 0)
         cap = max(3, 2 * -(-row.max_trials // PER_CALL))
@@ -515,6 +511,8 @@ async def _reserve_pilot_request(optimizer: Optimizer, study_id: int) -> bool:
 
 
 async def _write(optimizer: Optimizer, study_id: int) -> None:
+    if optimizer.llm is None:
+        return None
     try:
         row = await optimizer.get(study_id)
         if row is None or row.status != StudyStatus.RUNNING:

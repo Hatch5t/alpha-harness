@@ -33,6 +33,7 @@ class SavedDecision(ReviewDecision):
 
 
 class ReviewSnapshot(Out):
+    validation_exposure: str = "unknown"
     created_at: datetime
     candidates: list[CandidateEvidence]
     decision: SavedDecision | None
@@ -229,9 +230,27 @@ async def evaluate(experiment_id: int, state: State) -> ReviewSnapshot:
     )
     try:
         async with state.db.session() as session:
+            from ..research.registry import window_used
+
+            reused = await window_used(
+                session,
+                plan.region,
+                plan.validation_start.isoformat(),
+                plan.validation_end.isoformat(),
+                mode="live",
+                exclude_experiment=experiment_id,
+            )
+            exposure = (
+                "exploratory"
+                if reused or experiment.created_at.date() >= plan.validation_start
+                else "prospectively frozen; prior exposure unknown"
+            )
             row = CampaignReview(
                 experiment_id=experiment_id,
-                evidence={"candidates": [c.model_dump(mode="json") for c in candidates]},
+                evidence={
+                    "candidates": [c.model_dump(mode="json") for c in candidates],
+                    "validationExposure": exposure,
+                },
             )
             session.add(row)
             await session.flush()

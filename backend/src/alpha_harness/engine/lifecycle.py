@@ -13,6 +13,7 @@ though the alpha already exists — so the full request is hashed to recognise a
 
 import hashlib
 import json
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlparse
@@ -83,6 +84,23 @@ def request_hash(request: SimulationRequest) -> str:
     if isinstance(settings, dict) and settings.get("simulationMode") == FULL_MODE:
         del settings["simulationMode"]
     return hash_payload(payload)
+
+
+def configuration_key(payload: dict[str, Any]) -> str:
+    """Identity of the executed wire payload. Preserve unknown settings verbatim."""
+    from ..labs.fastexpr import ParseError, parse, render
+
+    normalized = dict(payload)
+    settings = dict(payload.get("settings") or {})
+    if settings.get("simulationMode") == FULL_MODE:
+        del settings["simulationMode"]
+    normalized["settings"] = settings
+    for key in ("regular", "selection", "combo"):
+        expression = normalized.get(key)
+        if isinstance(expression, str) and settings.get("language", "FASTEXPR") == "FASTEXPR":
+            with suppress(ParseError, RecursionError):
+                normalized[key] = render(parse(expression))
+    return hash_payload(normalized)
 
 
 async def remember(session: Any, record: SimulationRecord, alpha_id: str) -> None:
@@ -161,6 +179,7 @@ def new_record(
     return SimulationRecord(
         request_hash=request_hash(request),
         payload=payload,
+        configuration_key=configuration_key(payload),
         expression=request.regular or request.combo or request.selection,
         sim_type=str(request.type),
         instrument_type=settings.instrument_type,

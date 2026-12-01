@@ -324,6 +324,8 @@ class ResearchIO:
     async def generate(
         self, spec: CampaignSpec, ctx: Context, prompt: str
     ) -> tuple[Generated, dict[str, int]]:
+        if spec.uses_assistant or spec.mode == "live":
+            raise RuntimeError("Assistant input needed.")
         if not self.offline:
             answer = await self.state.llm.generate(
                 system=SYSTEM,

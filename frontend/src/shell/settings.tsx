@@ -26,7 +26,6 @@ import { REGION_AGNOSTIC_REGION, SIMULATION_SLOTS } from '@/api/platform'
 import { fmt } from '@/lib/format'
 import { usePreferences, useSavePreferences } from '@/lib/preferences'
 import { DEFAULT_SCOPE, useScopeOptions } from '@/lib/scope'
-import { useProviderLabel, useRunnableModels } from '@/screens/ai/shared'
 import { Button, Chips, ErrorNotice, Segmented, Skeleton, Switch } from '@/ui/kit'
 import { BACKDROP, Select } from '@/ui/overlay'
 import { MOD } from './desktop'
@@ -304,7 +303,6 @@ function AlphaRows({ current, change }: Rows) {
   return (
     <>
       <PnlRow current={current} change={change} />
-      <DescriptionModelRow current={current} change={change} />
     </>
   )
 }
@@ -346,71 +344,6 @@ function PnlRow({ current, change }: Rows) {
 }
 
 /** The Select's value for no choice: model refs always hold a colon, so it names none. */
-const AUTOMATIC = 'automatic'
-
-function DescriptionModelRow({ current, change }: Rows) {
-  const { runnable, all, ready } = useRunnableModels()
-  const providerLabel = useProviderLabel()
-  const named = (m: { id: string; provider: string }) => `${m.id} · ${providerLabel(m.provider)}`
-  const chosen = current.descriptionModel ?? AUTOMATIC
-  const kept = all.find((m) => m.ref === chosen)
-  const runs = chosen === AUTOMATIC || runnable.some((m) => m.ref === chosen)
-  const items = [
-    { value: AUTOMATIC, label: 'Automatic' },
-    ...runnable.map((m) => ({ value: m.ref, label: named(m) })),
-    // A choice that can no longer run keeps its place, so it reads as it was made, and why.
-    ...(runs
-      ? []
-      : [
-          {
-            value: chosen,
-            label: kept ? `${named(kept)} (no enabled Key)` : `${chosen} (no longer set up)`,
-          },
-        ]),
-  ]
-  const [busiest] = runnable
-  const status = !ready
-    ? null
-    : !busiest
-      ? 'Off: none of your Keys can run a model. Add a Key and a model under LLM Integration.'
-      : !runs
-        ? kept
-          ? 'It has no enabled Key, so Write with AI is off. Enable one under LLM Integration.'
-          : 'It is no longer set up, so Write with AI is off. Choose another model.'
-        : chosen === AUTOMATIC
-          ? `Automatic uses ${named(busiest)}: most requests left today.`
-          : null
-  return (
-    <SettingRow
-      title="Power Pool Alpha Descriptions"
-      description={
-        // A sentence a line, each short enough not to wrap in the dialog.
-        <>
-          <span className="block">
-            Writes a Power Pool Alpha's description when you press Write with AI on its page.
-          </span>
-          <span className="block">
-            It sees only that Alpha's expression and the fields and operators it uses.
-          </span>
-        </>
-      }
-      control={() => (
-        <Select
-          label="Model for Power Pool Alpha Descriptions"
-          items={items}
-          value={chosen}
-          className="w-96"
-          disabled={ready && !busiest}
-          onChange={(next) => change({ descriptionModel: next === AUTOMATIC ? null : next })}
-        />
-      )}
-      stacked
-    >
-      {status && <Status>{status}</Status>}
-    </SettingRow>
-  )
-}
-
 // ── Updates ──────────────────────────────────────────────────────────────────────────────
 
 const CHECK_EVERY: { value: string; label: string }[] = [

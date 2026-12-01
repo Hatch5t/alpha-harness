@@ -1,18 +1,20 @@
 """Local research orchestration, evidence and explicit spending approvals."""
 
+import asyncio
 import hashlib
 import json
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Query
 from fastapi.responses import JSONResponse
 from pydantic import Field
 from sqlalchemy import select
 
-from ..db.models import ResearchBudget, ResearchCampaign, ResearchProfile, utcnow
+from ..db.models import ResearchBudget, ResearchCampaign, ResearchProfile, Template, utcnow
 from ..labs.notebook_import import ImportRefused, preview_notebook
-from ..research import budget, profiles
+from ..research import budget, profiles, registry
 from ..research.schemas import (
+    AssistantInput,
     Authorization,
     CampaignSpec,
     CandidateDecision,
@@ -125,6 +127,35 @@ async def notebook(body: Notebook) -> dict[str, Any]:
     }
 
 
+@router.get("/archive")
+async def archived_report(state: State) -> dict[str, Any]:
+    """Optional evidence archive produced by the offline replay command."""
+    path = state.settings.data_dir / "candidate-report.json"
+    try:
+        raw = await asyncio.to_thread(path.read_bytes)
+    except FileNotFoundError:
+        return {"candidates": []}
+    return json.loads(raw)
+
+
+@router.get("/history")
+async def experiment_history(
+    state: State,
+    after: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+) -> dict[str, Any]:
+    return await registry.history(state, after, limit)
+
+
+@router.get("/library")
+async def historical_library(state: State) -> list[dict[str, Any]]:
+    async with state.db.session() as session:
+        rows = await session.scalars(
+            select(Template).where(Template.library_key.is_not(None)).order_by(Template.id)
+        )
+        return [{"templateId": r.id, "name": r.name, "history": r.historical_source} for r in rows]
+
+
 @router.get("/{campaign_id}")
 async def report(campaign_id: int, state: State) -> dict[str, Any]:
     return await state.research.report(campaign_id)
@@ -143,6 +174,12 @@ async def download(campaign_id: int, state: State) -> JSONResponse:
             "Cache-Control": "no-store",
         },
     )
+
+
+@router.put("/{campaign_id}/assistant-input")
+async def assistant_input(campaign_id: int, body: AssistantInput, state: State) -> dict[str, Any]:
+    await state.research.supply(campaign_id, body)
+    return await state.research.report(campaign_id)
 
 
 @router.post("/{campaign_id}/authorize")

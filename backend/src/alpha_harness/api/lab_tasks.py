@@ -671,6 +671,7 @@ class Blocked(Out):
 class SubmissionOrder(Out):
     """Greedy submission, best After-Cost Sharpe first, worked out without submitting."""
 
+    portfolio_comparison: dict[str, Any] | None = None
     candidates: int
     picks: list[SubmissionPick]
     blocked: list[Blocked]
@@ -683,11 +684,19 @@ async def power_pool_order(body: AlphaIds, state: State) -> SubmissionOrder:
     """How many of these Alphas could be submitted one after another: each pick joins its
     region's Power Pool, and the rest are judged again against it, as BRAIN would after a
     submission and a Portfolio sync. Nothing is submitted and nothing is downloaded."""
+    return await compare_shortlist(state, body.alpha_ids)
+
+
+async def compare_shortlist(
+    state: State, alpha_ids: list[str], families: dict[str, str] | None = None
+) -> SubmissionOrder:
     pool_meta = await _pool_members(state)
-    stored = await state.alphas.by_ids(list(dict.fromkeys(body.alpha_ids)))
-    candidates = {
+    stored = await state.alphas.by_ids(list(dict.fromkeys(alpha_ids)))
+    candidates: dict[str, dict[str, Any]] = {
         a: r for a, r in stored.items() if power_pool.is_power_pool(r) and not is_submitted(r)
     }
+    if families:
+        candidates = {a: r | {"source_family": families.get(a)} for a, r in candidates.items()}
     grid = await state.alphas.pnl_grid([*candidates, *pool_meta])
     pools: dict[str, list[str]] = {}
     for alpha_id, row in pool_meta.items():
@@ -697,8 +706,35 @@ async def power_pool_order(body: AlphaIds, state: State) -> SubmissionOrder:
     picks, blocked, unmeasured = await asyncio.to_thread(
         power_pool.submission_order, grid, meta, list(candidates), pools
     )
+    from ..research.selection import compare
+
+    comparison = {
+        "available": False,
+        "reason": "Shortlist at most eight Power Pool candidates to compare portfolios.",
+    }
+    if 0 < len(candidates) <= 8:
+        regions = {r.get("region") for r in candidates.values()}
+        baseline = sorted(
+            {
+                r["alpha_id"]
+                for r in await state.alphas.submitted_members()
+                if r.get("region") in regions
+            }
+        )
+        series = await state.alphas.series([*baseline, *candidates])
+        comparison = await asyncio.to_thread(
+            compare,
+            grid,
+            meta,
+            sorted(candidates),
+            pools,
+            baseline,
+            series,
+            [r["alphaId"] for r in picks],
+        )
     blocks = Counter(blocked.values())
     return SubmissionOrder(
+        portfolio_comparison=comparison,
         candidates=len(candidates),
         picks=[
             SubmissionPick(
@@ -847,6 +883,9 @@ async def top(
             ).all()
         )
     stored = await state.alphas.by_ids([t.alpha_id for t in best if t.alpha_id])
+    from ..research.registry import observe_lab
+
+    await observe_lab(state.db, task_id, stored)
     current = {a: checks_of(r.get("checks")) for a, r in stored.items() if r.get("checks")}
     # A region-agnostic parent is judged on its children, as BRAIN judges it.
     current |= await state.alphas.family_checks(stored)

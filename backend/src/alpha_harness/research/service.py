@@ -14,9 +14,10 @@ from pydantic import ValidationError
 from sqlalchemy import func, select, update
 
 from ..account import SCHEMA_KEY
-from ..brain.schemas import FULL_MODE, QUICK_MODE, SimulationRequest, SimulationSettings
+from ..brain.schemas import FULL_MODE, SimulationRequest, SimulationSettings
 from ..brain.settings_schema import validate_settings
 from ..db.models import (
+    BrainCache,
     MetadataCache,
     ResearchBudget,
     ResearchCampaign,
@@ -27,15 +28,17 @@ from ..db.models import (
     ResearchHypothesis,
     ResearchProfile,
     ResearchReservation,
+    SimStatus,
     SimulationRecord,
     Study,
     StudyStatus,
+    Template,
     Trial,
     TrialState,
     utcnow,
 )
 from ..labs import scheduler, template
-from ..labs.fastexpr import operator_table
+from ..labs.fastexpr import operator_table, parse, walk
 from ..labs.notebook_import import ImportRefused, preview_notebook
 from ..labs.pilot import candidates as quick_choices
 from ..labs.power_pool import Context, Rejected, check
@@ -43,9 +46,21 @@ from ..labs.power_pool_preflight import repair_temporal_vector
 from ..labs.template_document import FieldsVariable
 from ..llm.failures import failure
 from ..llm.keys import BudgetExhaustedError, LLMError
-from . import budget, evidence, profiles
+from . import budget, evidence, profiles, registry
+from .assessments import native_assessment, portfolio_fingerprint
 from .io import SYSTEM, ResearchIO
-from .schemas import SAMPLER, CampaignSpec, Generated, GeneratedAlpha, Hypothesis, Limits, Profile
+from .schemas import (
+    SAMPLER,
+    AssistantBatch,
+    AssistantInput,
+    AssistantProposal,
+    CampaignSpec,
+    Generated,
+    GeneratedAlpha,
+    Hypothesis,
+    Limits,
+    Profile,
+)
 
 
 class ResearchError(ValueError):
@@ -252,6 +267,8 @@ class ResearchService:
         )
         if profile and profile.required_theme != spec.expected_theme and profile.required_theme:
             problems.append("The profile requires its recorded platform theme.")
+        if spec.mode == "live" and spec.purpose == "power_pool" and spec.profile_id != "power_pool":
+            problems.append("Power Pool research requires its verified Power Pool profile.")
         if spec.profile_id == "power_pool" and spec.purpose != "power_pool":
             problems.append(
                 "Power Pool profile requires Power Pool validation and operator limits."
@@ -295,13 +312,7 @@ class ResearchService:
                 problems.extend(
                     validate_settings(
                         metadata.value,
-                        SimulationSettings(
-                            region=spec.region,
-                            delay=spec.delay,
-                            universe=spec.universe,
-                            neutralization=spec.neutralization,
-                            simulation_mode=QUICK_MODE,
-                        ).model_dump(by_alias=True, exclude_none=True),
+                        spec.quick_settings().model_dump(by_alias=True, exclude_none=True),
                     )
                 )
             if not self.state.auth.session.authenticated:
@@ -311,19 +322,6 @@ class ResearchService:
             if not self.state.engine.quick_allowed:
                 problems.append(
                     "BRAIN Quick-mode permission is required; Full is never silently substituted."
-                )
-            if not spec.templates and self.state.models.get(spec.model) is None:
-                problems.append("Choose an existing configured provider model.")
-            if not spec.templates and (
-                spec.pricing is None or spec.pricing.verified_on > utcnow().date()
-            ):
-                problems.append(
-                    "Record verified model pricing, including zero-cost pricing, "
-                    "before authorizing requests."
-                )
-            if spec.pricing and (utcnow().date() - spec.pricing.verified_on).days > 30:
-                problems.append(
-                    "Model price verification is older than 30 days; verify current maximum rates."
                 )
         used = Counter(h.dataset_id for h in history if h.document.get("region") == spec.region)
         opportunities: list[dict[str, Any]] = []
@@ -364,8 +362,9 @@ class ResearchService:
             "warnings": [
                 "Quick results are preliminary; no submission is automatic.",
                 (
-                    "Price bounds use your verified highest applicable token rates; "
-                    "provider billing is not configured here."
+                    "Assistant input is required for new ideas."
+                    if spec.uses_assistant
+                    else "Deterministic templates or synthetic offline fixtures supply ideas."
                 ),
             ]
             + (
@@ -570,8 +569,114 @@ class ResearchService:
         else:
             raise ResearchError("Unknown persisted research phase.")
 
+    async def supply(self, campaign_id: int, body: AssistantInput) -> None:
+        async with self._locks.setdefault(campaign_id, asyncio.Lock()):
+            row = await self.get(campaign_id)
+            spec = CampaignSpec.model_validate(row.config)
+            if not spec.uses_assistant or body.cycle != row.cursor["cycle"]:
+                raise ResearchError(
+                    "Assistant input requires the matching assistant campaign cycle."
+                )
+            digest = hashlib.sha256(
+                json.dumps(body.model_dump(mode="json"), sort_keys=True).encode()
+            ).hexdigest()
+            if row.cursor.get("consumedInput") == digest:
+                return
+            if row.status not in {"DRAFT", "RUNNING", "BLOCKED", "PAUSED"} or row.cursor[
+                "stage"
+            ] not in {"DISCOVER", "GENERATE"}:
+                raise ResearchError("This cycle has already entered simulation.")
+            if row.cursor.get("inputDigest") not in {None, digest}:
+                raise ResearchError("A batch for this cycle is already queued.")
+            contexts = {ctx.id for ctx in await self._ios[row.mode].contexts(spec)}
+            if any(b.dataset_id not in contexts for b in body.batches):
+                raise ResearchError("The dataset is absent from this campaign's cached scope.")
+            async with self.db.session() as session:
+                if await session.scalar(
+                    select(ResearchEvent.id).where(
+                        ResearchEvent.campaign_id == row.id,
+                        ResearchEvent.key == f"input:{body.cycle}:{digest}",
+                    )
+                ):
+                    return
+                for window in body.inspected_periods:
+                    session.add(
+                        ResearchExposure(
+                            campaign_id=row.id,
+                            region=spec.region,
+                            dataset_id="*",
+                            start=window.start.isoformat(),
+                            end=window.end.isoformat(),
+                            purpose="assistant_inspection",
+                        )
+                    )
+                for batch in body.batches:
+                    for proposal in batch.alphas:
+                        if proposal.parent_candidate_id and not await session.get(
+                            ResearchCandidate, proposal.parent_candidate_id
+                        ):
+                            raise ResearchError("Unknown parent candidate.")
+                        if proposal.library_template_id and not await session.get(
+                            Template, proposal.library_template_id
+                        ):
+                            raise ResearchError("Unknown library template.")
+                current = await session.get(ResearchCampaign, row.id)
+                current.cursor = current.cursor | {
+                    "assistantInput": body.model_dump(mode="json"),
+                    "inputDigest": digest,
+                }
+                if current.status == "BLOCKED" and current.message == "Assistant input needed.":
+                    current.status, current.message = "RUNNING", None
+                await self.event(
+                    session,
+                    row.id,
+                    f"input:{body.cycle}:{digest}",
+                    "assistant_input",
+                    {
+                        "sha256": digest,
+                        "inspections": [w.model_dump(mode="json") for w in body.inspected_periods],
+                    },
+                )
+
+    async def _assistant_generation(self, row: ResearchCampaign, spec: CampaignSpec) -> None:
+        if not row.cursor.get("assistantInput"):
+            await self._block(row, "Assistant input needed.")
+            return
+        body = AssistantInput.model_validate(row.cursor["assistantInput"])
+        io = self._ios[row.mode]
+        contexts = {ctx.id: ctx for ctx in await io.contexts(spec)}
+        table = operator_table(await io.operators())
+        for index, batch in enumerate(body.batches):
+            ctx = contexts.get(batch.dataset_id)
+            if not ctx:
+                raise budget.BudgetBlocked("Refresh the cached fields for the supplied dataset.")
+            key = f"assistant:{body.cycle}:{row.cursor['inputDigest']}:{index}"
+            await self._save_generation(row, spec, ctx, batch, table, key)
+        async with self.db.session() as session:
+            current = await session.get(ResearchCampaign, row.id)
+            accepted = any(
+                c.provenance.get("cycle") == body.cycle
+                for c in await session.scalars(
+                    select(ResearchCandidate).where(
+                        ResearchCandidate.campaign_id == row.id,
+                        ResearchCandidate.status == "VALIDATED",
+                    )
+                )
+            )
+            current.cursor = current.cursor | {
+                "assistantInput": None,
+                "inputDigest": None,
+                "consumedInput": row.cursor["inputDigest"],
+                "stage": "QUICK" if accepted else "GENERATE",
+            }
+            if not accepted and current.status == "RUNNING":
+                current.status, current.message = "BLOCKED", "Assistant input needed."
+
     async def _generate(self, row: ResearchCampaign, spec: CampaignSpec) -> None:
         io = self._ios[row.mode]
+        if spec.uses_assistant:
+            await self._assistant_generation(row, spec)
+            return
         contexts = {ctx.id: ctx for ctx in await io.contexts(spec)}
         done = list(row.cursor.get("generated", []))
         maximum = (
@@ -823,11 +928,17 @@ class ResearchService:
         row: ResearchCampaign,
         spec: CampaignSpec,
         ctx: Context,
-        generated: Generated,
+        generated: Generated | AssistantBatch,
         operators: dict[str, Any],
         operation: str,
     ) -> None:
         async with self.db.session() as session:
+            if await session.scalar(
+                select(ResearchEvent.id).where(
+                    ResearchEvent.campaign_id == row.id, ResearchEvent.key == operation + ":saved"
+                )
+            ):
+                return
             existing = list(
                 await session.scalars(
                     select(ResearchCandidate).where(ResearchCandidate.campaign_id == row.id)
@@ -875,6 +986,7 @@ class ResearchService:
                 status, reason, used = "VALIDATED", None, frozenset()
                 identity = hashlib.sha256(original.encode()).hexdigest()
                 structure, complexity = identity, 0
+                candidate = original
                 try:
                     if set(generated.hypotheses[alpha.hypothesis].fields_required) - ctx.names:
                         raise Rejected("Hypothesis requires fields absent from this cached market.")
@@ -925,13 +1037,7 @@ class ResearchService:
                         expression=expression,
                         identity=identity,
                         structure=structure,
-                        settings=SimulationSettings(
-                            region=spec.region,
-                            delay=spec.delay,
-                            universe=spec.universe,
-                            neutralization=spec.neutralization,
-                            simulation_mode=QUICK_MODE,
-                        ).model_dump(by_alias=True, exclude_none=True),
+                        settings=spec.quick_settings().model_dump(by_alias=True, exclude_none=True),
                         status=status,
                         reason=reason,
                         provenance={
@@ -941,7 +1047,38 @@ class ResearchService:
                                 f.id: f.coverage for f in (*ctx.fields, *ctx.basics) if f.id in used
                             },
                             "family": hypothesis.family,
-                            "model": spec.model if row.mode == "live" else "synthetic",
+                            "descriptionMatchesExpression": status == "VALIDATED"
+                            and candidate == original,
+                            "sourceFamily": "provider model outputs"
+                            if ctx.id.startswith("model")
+                            else ctx.id,
+                            "declaredFieldDifferences": sorted(
+                                used ^ set(generated.hypotheses[alpha.hypothesis].fields_required)
+                            ),
+                            "model": "assistant"
+                            if spec.uses_assistant
+                            else spec.model
+                            if row.mode == "live"
+                            else "synthetic",
+                            "assistant": alpha.model_dump(mode="json")
+                            if isinstance(alpha, AssistantProposal)
+                            else None,
+                            "catalogFields": [
+                                {
+                                    "id": f.id,
+                                    "type": f.type,
+                                    "definition": f.description,
+                                    "coverage": f.coverage,
+                                }
+                                for f in (*ctx.fields, *ctx.basics)
+                                if f.id in used
+                            ],
+                            "parsedOperators": sorted(
+                                {n.value for _, n in walk(parse(expression)) if n.kind == "call"}
+                            )
+                            if status == "VALIDATED"
+                            else [],
+                            "catalogReadAt": utcnow().isoformat(),
                             "cycle": row.cursor["cycle"],
                             "operators": complexity,
                             "templateSourceHash": spec.template_source_hash,
@@ -988,15 +1125,19 @@ class ResearchService:
                     )
                 )
                 datasets = Counter(c.provenance["dataset"] for c in previous)
-                families: Counter[int] = Counter()
+                sources = Counter(
+                    c.provenance.get("sourceFamily", c.provenance["dataset"]) for c in previous
+                )
+                families = Counter(c.provenance.get("family") for c in previous)
                 structures: Counter[str] = Counter()
                 picked = []
                 while proposals and len(picked) < target:
                     chosen = min(
                         proposals,
                         key=lambda c: (
+                            sources[c.provenance.get("sourceFamily", c.provenance["dataset"])],
                             datasets[c.provenance["dataset"]],
-                            families[c.hypothesis_id],
+                            families[c.provenance.get("family")],
                             structures[c.structure],
                             c.provenance.get("operators", 0),
                             c.id,
@@ -1004,22 +1145,18 @@ class ResearchService:
                     )
                     proposals.remove(chosen)
                     picked.append(chosen)
+                    sources[
+                        chosen.provenance.get("sourceFamily", chosen.provenance["dataset"])
+                    ] += 1
                     datasets[chosen.provenance["dataset"]] += 1
-                    families[chosen.hypothesis_id] += 1
+                    families[chosen.provenance.get("family")] += 1
                     structures[chosen.structure] += 1
                 last = await session.scalar(
                     select(func.max(Trial.number)).where(Trial.study_id == row.study_id)
                 )
                 number = int(last) + 1 if last is not None else 0
                 for candidate in picked:
-                    settings = SimulationSettings(
-                        region=spec.region,
-                        delay=spec.delay,
-                        universe=spec.universe,
-                        neutralization=spec.neutralization,
-                        simulation_mode=QUICK_MODE,
-                        visualization=False,
-                    )
+                    settings = spec.quick_settings()
                     trial = Trial(
                         study_id=row.study_id,
                         number=number,
@@ -1078,6 +1215,23 @@ class ResearchService:
             preflight = await self.preview(spec)
             if preflight["problems"]:
                 raise budget.BudgetBlocked(preflight["problems"][0])
+            from ..labs.dispatch_validation import preflight as check_dispatch
+
+            issues = await check_dispatch(
+                io.optimizer,
+                [scheduler.request_of(t) for t in ready],
+                power_pool=spec.purpose == "power_pool",
+            )
+            accepted = []
+            async with self.db.session() as session:
+                for trial, reasons in zip(ready, issues, strict=True):
+                    if reasons:
+                        rejected = await session.get(Trial, trial.id)
+                        rejected.state, rejected.finished_at = TrialState.FAIL, utcnow()
+                        rejected.message = "Local preflight: " + " ".join(reasons)
+                    else:
+                        accepted.append(trial)
+            ready = accepted
         if ready:
             # The group is immutable; a pause reuses its reservation and dispatch identities.
             await budget.reserve(
@@ -1146,12 +1300,22 @@ class ResearchService:
             }
         for trial in failed:
             record = records.get(trial.simulation_record_id)
+            if (record and record.status == SimStatus.CANCELLED) or (
+                trial.message or ""
+            ).startswith("Local preflight:"):
+                continue
             if record is None or (
                 record.sent_at is not None and not record.platform_id and not record.alpha_id
             ):
                 return True
             if any(
-                word in (trial.message or "").lower() for word in ["uncertain", "answer was lost"]
+                word in (trial.message or "").lower()
+                for word in [
+                    "uncertain",
+                    "answer was lost",
+                    "unattributed batch",
+                    "did not report a result",
+                ]
             ):
                 return True
         return False
@@ -1186,6 +1350,20 @@ class ResearchService:
             trials = {
                 t.id: t for t in await session.scalars(select(Trial).where(Trial.id.in_(trial_ids)))
             }
+            records = {
+                r.id: r
+                for r in await session.scalars(
+                    select(SimulationRecord).where(
+                        SimulationRecord.id.in_(
+                            [
+                                t.simulation_record_id
+                                for t in trials.values()
+                                if t.simulation_record_id
+                            ]
+                        )
+                    )
+                )
+            }
             for candidate in candidates:
                 full = trials.get(candidate.full_trial_id)
                 quick = trials.get(candidate.quick_trial_id)
@@ -1195,6 +1373,11 @@ class ResearchService:
                         "_COMPLETE" if latest.state == TrialState.COMPLETE else "_FAILED"
                     )
                     if latest.state == TrialState.FAIL:
+                        record = records.get(latest.simulation_record_id)
+                        if record and registry.outcome(record) in {"uncertain", "cancelled"}:
+                            candidate.status = ("FULL_" if full else "QUICK_") + registry.outcome(
+                                record
+                            ).upper()
                         candidate.reason = (
                             latest.message
                             or "Simulation infrastructure failed; hypothesis quality is unknown."
@@ -1295,10 +1478,17 @@ class ResearchService:
         picked: list[Any] = []
         skipped: dict[int, str] = {}
         datasets: set[str] = set()
+        sources: set[str] = set()
+        hypotheses_picked: set[int] = set()
         while eligible and len(picked) < cap:
-            option = next(
-                (item for item in eligible if item[0].provenance["dataset"] not in datasets),
-                eligible[0],
+            option = min(
+                eligible,
+                key=lambda item: (
+                    item[0].provenance.get("sourceFamily", item[0].provenance["dataset"])
+                    in sources,
+                    item[0].hypothesis_id in hypotheses_picked,
+                    item[0].provenance["dataset"] in datasets,
+                ),
             )
             eligible.remove(option)
             candidate, trial, _, _ = option
@@ -1314,6 +1504,8 @@ class ResearchService:
                 continue
             picked.append(option)
             datasets.add(candidate.provenance["dataset"])
+            sources.add(candidate.provenance.get("sourceFamily", candidate.provenance["dataset"]))
+            hypotheses_picked.add(candidate.hypothesis_id)
         async with self.db.session() as session:
             last = await session.scalar(
                 select(func.max(Trial.number)).where(Trial.study_id == row.study_id)
@@ -1352,6 +1544,8 @@ class ResearchService:
             for detached in rows:
                 if detached.id not in promoted:
                     candidate = await session.get(ResearchCandidate, detached.id)
+                    if by_trial[candidate.quick_trial_id].state == TrialState.FAIL:
+                        continue
                     candidate.reason = skipped.get(candidate.id) or (
                         "Quick checks/finite positive Fitness and Sharpe did not pass."
                         if by_trial[candidate.quick_trial_id].number not in choices
@@ -1396,15 +1590,13 @@ class ResearchService:
                     select(Trial).where(Trial.id.in_([c.full_trial_id for c in candidates]))
                 )
             }
-            exposures = list(
-                await session.scalars(
-                    select(ResearchExposure).where(
-                        ResearchExposure.region == spec.region,
-                        ResearchExposure.campaign_id != row.id,
-                        ResearchExposure.start <= spec.validation_end.isoformat(),
-                        ResearchExposure.end >= spec.validation_start.isoformat(),
-                    )
-                )
+            exposures = await registry.window_used(
+                session,
+                spec.region,
+                spec.validation_start.isoformat(),
+                spec.validation_end.isoformat(),
+                mode=row.mode,
+                exclude_campaign=row.id,
             )
             tested = int(
                 await session.scalar(
@@ -1416,12 +1608,19 @@ class ResearchService:
             )
         ids = [t.alpha_id for t in fulls.values() if t.alpha_id]
         pool_rows: dict[str, dict[str, Any]] = {}
+        comparison = None
         if row.mode == "live" and spec.purpose == "power_pool" and ids:
             # Local Vault computation only; never sync or fetch additional alphas here.
-            from ..api.lab_tasks import local_power_pool
+            from ..api.lab_tasks import compare_shortlist, local_power_pool
 
             measured = await local_power_pool(self.state, ids)
             pool_rows = {r.alpha_id: r.model_dump(mode="json") for r in measured.rows}
+            families = {
+                str(fulls[c.full_trial_id].alpha_id): c.provenance.get("sourceFamily", "unknown")
+                for c in candidates
+                if fulls[c.full_trial_id].alpha_id
+            }
+            comparison = (await compare_shortlist(self.state, ids, families)).portfolio_comparison
         async with self.db.session() as session:
             all_candidates = list(
                 await session.scalars(
@@ -1455,7 +1654,7 @@ class ResearchService:
                 continue
             trial = fulls[candidate.full_trial_id]
             if trial.state != TrialState.COMPLETE or not trial.alpha_id:
-                report = {
+                report: dict[str, Any] = {
                     "recommendation": "needs_evidence_or_reject",
                     "confidence": "insufficient",
                     "reasons": [trial.message or "Full simulation did not complete."],
@@ -1476,7 +1675,7 @@ class ResearchService:
                     or int(row.cursor["cycle"]) > 0
                     or bool(row.cursor.get("evidence_version")),
                     created_before_validation=row.created_at.date() < spec.validation_start,
-                    other_selected=selected,
+                    other_selected=[a for a in ids if a != trial.alpha_id],
                     pool_rows=pool_rows,
                     field_coverage=candidate.provenance.get("fieldCoverage"),
                     sensitivity=[
@@ -1497,10 +1696,47 @@ class ResearchService:
                         and c.quick_trial_id in quicks
                     ],
                 )
-                if report["recommendation"] == "approve_for_manual_review":
-                    selected.append(trial.alpha_id)
             async with self.db.session() as session:
                 current = await session.get(ResearchCandidate, candidate.id)
+                report["evaluatedAt"] = utcnow().isoformat()
+                report["portfolioFingerprint"] = portfolio_fingerprint(submitted)
+                cached = (
+                    await session.get(BrainCache, f"check:{trial.alpha_id}")
+                    if row.mode == "live"
+                    else None
+                )
+                checks = (
+                    ((cached.body.get("is") or {}).get("checks") or [])
+                    if cached
+                    else report.get("nativeChecks", [])
+                )
+                native = native_assessment(
+                    checks,
+                    stored.get(trial.alpha_id, {}).get("simulation_mode"),
+                    cached.fetched_at if cached else None,
+                    utcnow(),
+                    "BRAIN check cache"
+                    if cached
+                    else "Vault snapshot"
+                    if row.mode == "live"
+                    else "synthetic fixture",
+                )
+                report["nativeAssessment"] = native
+                if row.mode == "live" and (
+                    native["freshness"] != "fresh"
+                    or native["nativeVerdict"] != "submittable"
+                    or (spec.purpose == "regular" and native["regular"] != "submittable")
+                    or (spec.purpose == "power_pool" and native["powerPool"] != "submittable")
+                ):
+                    report["reasons"].append(
+                        "Fresh native checks for this submission route are required."
+                    )
+                    report["recommendation"], report["confidence"] = (
+                        "needs_evidence_or_reject",
+                        "insufficient",
+                    )
+                if report["recommendation"] == "approve_for_manual_review":
+                    selected.append(trial.alpha_id)
                 current.evidence = report
                 await self.event(
                     session,
@@ -1532,6 +1768,7 @@ class ResearchService:
                 f"evaluation:{row.cursor['cycle']}:{row.cursor.get('evidence_version', 0)}",
                 "evaluation",
                 {
+                    "portfolioComparison": comparison,
                     "fullCandidates": len(candidates),
                     "recommended": len(selected),
                     "emptyReason": "No qualifying Full evidence; rejection reasons retained."
@@ -1581,7 +1818,7 @@ class ResearchService:
                     for c in own
                 ):
                     hypothesis.status = "PROMISING"
-                elif any(c.status.endswith("FAILED") for c in own):
+                elif any(c.status.endswith(("FAILED", "UNCERTAIN", "CANCELLED")) for c in own):
                     hypothesis.status = "INFRASTRUCTURE_BLOCKED"
                 elif any(
                     c.evidence
@@ -1602,7 +1839,11 @@ class ResearchService:
                 and improved
                 and bool(row.cursor.get("recommended", 0))
                 and spent.get("quick", 0) < spec.limits.quick
-                and (bool(spec.templates) or spent.get("requests", 0) < spec.limits.requests)
+                and (
+                    spec.uses_assistant
+                    or bool(spec.templates)
+                    or spent.get("requests", 0) < spec.limits.requests
+                )
             )
             action = "explore_new_family" if proceed else "stop_preserve_budget"
             await self.event(
@@ -1845,13 +2086,27 @@ class ResearchService:
                     "state": trial.state,
                     "alphaId": trial.alpha_id,
                     "result": trial.result,
-                    "settings": trial.settings,
+                    "settings": scheduler.request_of(trial).to_wire()["settings"],
+                    "simulationRecordId": trial.simulation_record_id,
+                    "finishedAt": trial.finished_at.isoformat() if trial.finished_at else None,
                     "message": trial.message,
                 }
                 if trial
                 else None
             )
 
+        if row.mode == "live" and any(c.evidence for c in candidates):
+            for candidate, reasons in await self._stale_evidence(candidates):
+                # Project current usability without replacing the dated historical report.
+                if candidate.evidence is None:
+                    continue
+                candidate.evidence = candidate.evidence | {
+                    "recordedRecommendation": candidate.evidence.get("recommendation"),
+                    "recommendation": "needs_evidence_or_reject",
+                    "confidence": "insufficient",
+                    "requiresRefresh": True,
+                    "reasons": [*candidate.evidence.get("reasons", []), *reasons],
+                }
         document = {
             **await self.generation_outcome(row),
             "components": await self.components(CampaignSpec.model_validate(row.config)),
@@ -1865,6 +2120,14 @@ class ResearchService:
             "retryAt": row.retry_at.isoformat() if row.retry_at else None,
             "createdAt": row.created_at.isoformat(),
             "counts": counts,
+            "portfolioComparison": next(
+                (
+                    e.payload.get("portfolioComparison")
+                    for e in sorted(events, key=lambda item: -item.id)
+                    if e.kind == "evaluation"
+                ),
+                None,
+            ),
             "shortlist": [
                 c.id
                 for c in candidates
@@ -1891,6 +2154,11 @@ class ResearchService:
                 {
                     "id": c.id,
                     "hypothesisId": c.hypothesis_id,
+                    "name": (c.provenance.get("assistant") or {}).get("name"),
+                    "description": (c.provenance.get("assistant") or {}).get("description")
+                    if c.provenance.get("descriptionMatchesExpression", c.original == c.expression)
+                    else None,
+                    "settings": c.settings,
                     "original": c.original,
                     "expression": c.expression,
                     "identity": c.identity,
@@ -1934,11 +2202,53 @@ class ResearchService:
         safe["dataQuality"] = {"nonfiniteValuesMadeMissing": issues}
         return safe
 
+    async def _stale_evidence(
+        self, candidates: list[ResearchCandidate]
+    ) -> list[tuple[ResearchCandidate, list[str]]]:
+        from datetime import datetime
+
+        portfolio = portfolio_fingerprint(await self.state.alphas.submitted_members())
+        stale = []
+        async with self.db.session() as session:
+            for c in candidates:
+                if not c.evidence:
+                    continue
+                reasons = []
+                if c.evidence.get("portfolioFingerprint") != portfolio:
+                    reasons.append(
+                        "Submitted portfolio has changed or its earlier membership is unknown."
+                    )
+                native = c.evidence.get("nativeAssessment") or {}
+                observed = native.get("observedAt")
+                if not observed or utcnow() - datetime.fromisoformat(observed) > timedelta(
+                    hours=24
+                ):
+                    reasons.append("Native checks need a fresh observation.")
+                elif c.full_trial_id:
+                    trial = await session.get(Trial, c.full_trial_id)
+                    cache = (
+                        await session.get(BrainCache, f"check:{trial.alpha_id}") if trial else None
+                    )
+                    if not cache or cache.fetched_at.isoformat() != observed:
+                        reasons.append("Native check evidence has changed.")
+                if reasons:
+                    stale.append((c, reasons))
+        return stale
+
     async def decision(self, campaign_id: int, candidate_id: int, decision: str, note: str) -> None:
         async with self.db.session() as session:
             candidate = await session.get(ResearchCandidate, candidate_id)
             if candidate is None or candidate.campaign_id != campaign_id:
                 raise ResearchError("Candidate was not found in this campaign.")
+            campaign = await session.get(ResearchCampaign, campaign_id)
+            if (
+                decision == "approve_for_manual_review"
+                and campaign.mode == "live"
+                and await self._stale_evidence([candidate])
+            ):
+                raise ResearchError(
+                    "Refresh changed or stale portfolio and native evidence before review."
+                )
             if decision == "approve_for_manual_review" and not (
                 candidate.evidence
                 and candidate.evidence.get("fullEligibilityObserved")

@@ -7,6 +7,7 @@ from typing import Any, Literal, Self
 
 from pydantic import Field, model_validator
 
+from ..brain.schemas import QUICK_MODE, SimulationSettings
 from ..campaign_review import ResearchDesign
 from ..catalog.queries import FieldFilter  # noqa: TC001 — Pydantic schema
 from ..labs.template_document import TemplateBody  # noqa: TC001 — Pydantic schema
@@ -67,6 +68,8 @@ class Profile(Out):
 
 
 class CampaignSpec(ResearchDesign):
+    simulation_settings: SimulationSettings | None = None
+    assistant_input: bool = False
     purpose: Literal["regular", "power_pool"] = "regular"
     name: str = Field(default="Grandmaster Research Campaign #1", min_length=1, max_length=128)
     mode: Mode = "offline"
@@ -93,6 +96,23 @@ class CampaignSpec(ResearchDesign):
 
     @model_validator(mode="after")
     def consistent(self) -> Self:
+        if self.simulation_settings:
+            settings = self.simulation_settings
+            if (settings.region, settings.universe, settings.delay, settings.neutralization) != (
+                self.region,
+                self.universe,
+                self.delay,
+                self.neutralization,
+            ):
+                raise ValueError("Simulation settings must match the frozen campaign scope.")
+            if (
+                settings.instrument_type != "EQUITY"
+                or settings.language != "FASTEXPR"
+                or settings.simulation_mode
+            ):
+                raise ValueError(
+                    "Use EQUITY FASTEXPR settings. The controller owns Quick and Full phases."
+                )
         if self.region == "ALL":
             raise ValueError(
                 "Use separate single-region components; ARC cannot bypass region budgets."
@@ -103,13 +123,33 @@ class CampaignSpec(ResearchDesign):
             raise ValueError("A campaign needs a positive Quick budget.")
         if self.limits.full > self.limits.quick:
             raise ValueError("Full promotions cannot exceed the Quick candidate budget.")
-        if not self.templates and self.limits.requests < 1:
+        if not self.uses_assistant and not self.templates and self.limits.requests < 1:
             raise ValueError("Generation needs a provider request or declared templates.")
         return self
 
+    @property
+    def uses_assistant(self) -> bool:
+        # Historical live templates remain deterministic. New live research can never
+        # fall through to an external generator, including older persisted cursors.
+        return self.assistant_input or (self.mode == "live" and not self.templates)
+
+    def quick_settings(self) -> SimulationSettings:
+        settings = self.simulation_settings or SimulationSettings(
+            region=self.region,
+            delay=self.delay,
+            universe=self.universe,
+            neutralization=self.neutralization,
+        )
+        return settings.model_copy(update={"simulation_mode": QUICK_MODE, "visualization": False})
+
     def digest(self) -> str:
+        exclude = set()
+        if self.simulation_settings is None:
+            exclude.add("simulation_settings")
+        if not self.assistant_input:
+            exclude.add("assistant_input")
         return hashlib.sha256(
-            json.dumps(self.model_dump(mode="json"), sort_keys=True).encode()
+            json.dumps(self.model_dump(mode="json", exclude=exclude), sort_keys=True).encode()
         ).hexdigest()
 
 
@@ -132,9 +172,9 @@ class GeneratedAlpha(Out):
     hypothesis: int = Field(ge=0, le=5)
 
 
-class Generated(Out):
+class Generated[T: GeneratedAlpha = GeneratedAlpha](Out):
     hypotheses: list[Hypothesis] = Field(min_length=1, max_length=6)
-    alphas: list[GeneratedAlpha] = Field(min_length=1, max_length=40)
+    alphas: list[T] = Field(min_length=1, max_length=40)
 
     @classmethod
     def provider_schema(cls) -> dict[str, Any]:
@@ -179,6 +219,36 @@ class Generated(Out):
         if any(alpha.hypothesis >= len(self.hypotheses) for alpha in self.alphas):
             raise ValueError("Each expression must reference a supplied hypothesis.")
         return self
+
+
+class AssistantProposal(GeneratedAlpha):
+    name: str = Field(min_length=1, max_length=128)
+    description: str = Field(min_length=12, max_length=8000)
+    field_reasons: dict[str, str] = Field(default_factory=dict, max_length=30)
+    parent_candidate_id: int | None = Field(default=None, ge=1)
+    library_template_id: int | None = Field(default=None, ge=1)
+
+
+class AssistantBatch(Generated[AssistantProposal]):
+    dataset_id: str = Field(min_length=1, max_length=128)
+
+
+class InspectedPeriod(Out):
+    start: date
+    end: date
+    source: str = Field(min_length=3, max_length=500)
+
+    @model_validator(mode="after")
+    def chronological(self) -> Self:
+        if self.end < self.start:
+            raise ValueError("Inspection end precedes its start.")
+        return self
+
+
+class AssistantInput(Out):
+    inspected_periods: list[InspectedPeriod] = Field(default_factory=list, max_length=100)
+    cycle: int = Field(ge=0, le=9)
+    batches: list[AssistantBatch] = Field(min_length=1, max_length=30)
 
 
 class Authorization(Out):

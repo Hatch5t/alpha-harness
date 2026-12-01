@@ -28,7 +28,12 @@ async def telemetry(websocket: WebSocket) -> None:
     state: AppState = websocket.app.state.harness
     # Browsers always send Origin on a handshake, and CORS does not cover sockets: without
     # this any page the user visits could open one. Missing and "null" fail the same test.
-    if websocket.headers.get("origin") not in ALLOWED_ORIGINS:
+    origin = websocket.headers.get("origin")
+    local_origin = (
+        websocket.url.hostname in {"127.0.0.1", "localhost"}
+        and origin == f"http://{websocket.url.netloc}"
+    )
+    if not local_origin and origin not in ALLOWED_ORIGINS:
         await websocket.close(code=1008)
         return
     await state.hub.connect(websocket)

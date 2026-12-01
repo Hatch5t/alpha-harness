@@ -7,8 +7,6 @@ import { useState } from 'react'
 import { toast } from 'sonner'
 import { POWER_POOL_DESCRIPTION_MIN_LENGTH } from '@/api/platform'
 import { cn } from '@/lib/cn'
-import { usePreferences } from '@/lib/preferences'
-import { useRunnableModels } from '@/screens/ai/shared'
 import { Button, ErrorNotice, Field, Input, Panel, Textarea } from '@/ui/kit'
 import { Confirm, Select } from '@/ui/overlay'
 import { type AlphaInfo, type AlphaView, alpha as api } from './api'
@@ -80,25 +78,8 @@ function AlphaId({ alphaId }: { alphaId: string }) {
   )
 }
 
-/** Why Write with AI cannot run: null when it can, undefined while that is still being read.
- *  It needs a model one of the Keys can run. */
-function useWriterBlocked(): string | null | undefined {
-  const { runnable, all, ready } = useRunnableModels()
-  const preferences = usePreferences()
-  if (!ready || preferences.isPending) return undefined
-  const chosen = preferences.data?.descriptionModel
-  if (runnable.length === 0)
-    return 'Write with AI is off: none of your Keys can run a model. Add a Key, and set up a model for it, under LLM Integration.'
-  if (chosen && !all.some((m) => m.ref === chosen))
-    return 'Write with AI is off: the model chosen in Settings › Alphas is no longer set up. Choose another one there.'
-  if (chosen && !runnable.some((m) => m.ref === chosen))
-    return 'Write with AI is off: the model chosen in Settings › Alphas has no enabled Key. Enable one under LLM Integration, or choose another model.'
-  return null
-}
-
 export function PropertiesPanel({ alpha }: { alpha: AlphaInfo }) {
   const queryClient = useQueryClient()
-  const blocked = useWriterBlocked()
   const saved = draftOf(alpha)
   const [draft, setDraft] = useState<Draft>(saved)
   const dirty = JSON.stringify(draft) !== JSON.stringify(saved)
@@ -122,14 +103,16 @@ export function PropertiesPanel({ alpha }: { alpha: AlphaInfo }) {
         )
       }
       return api.save(alpha.alphaId, {
-        name: draft.name,
-        category: draft.category,
-        color: draft.color,
-        tags: draft.tags
-          .split(',')
-          .map((t) => t.trim())
-          .filter(Boolean),
-        description: draft.description,
+        ...(draft.name !== saved.name && { name: draft.name }),
+        ...(draft.category !== saved.category && { category: draft.category }),
+        ...(draft.color !== saved.color && { color: draft.color }),
+        ...(draft.tags !== saved.tags && {
+          tags: draft.tags
+            .split(',')
+            .map((t) => t.trim())
+            .filter(Boolean),
+        }),
+        ...(draft.description !== saved.description && { description: draft.description }),
       })
     },
     onSuccess: (info) => {
@@ -268,12 +251,11 @@ export function PropertiesPanel({ alpha }: { alpha: AlphaInfo }) {
               <Button
                 size="sm"
                 loading={write.isPending}
-                disabled={blocked !== null}
-                title="The model chosen in Settings › Alphas writes it from this Alpha's expression, fields and operators"
+                title="Load the assistant draft saved for this expression"
                 onClick={() => write.mutate()}
               >
                 {!write.isPending && <SparklesIcon aria-hidden />}
-                {draft.description.trim() ? 'Rewrite with AI' : 'Write with AI'}
+                Load assistant draft
               </Button>
               <Button
                 size="sm"
@@ -283,10 +265,6 @@ export function PropertiesPanel({ alpha }: { alpha: AlphaInfo }) {
                 Use the template
               </Button>
             </div>
-            {/* A disabled button shows no tooltip, so the reason is said here. */}
-            {blocked && (
-              <p className="w-full text-body-compact text-pretty text-ink-subtle">{blocked}</p>
-            )}
           </div>
         )}
         <Textarea
